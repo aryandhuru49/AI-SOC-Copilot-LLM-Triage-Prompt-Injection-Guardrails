@@ -25,8 +25,9 @@ load_dotenv()
 
 _MODEL = os.getenv("TRIAGE_MODEL", "claude-sonnet-5")
 # Overridable for read-only filesystems (e.g. AWS Lambda -> /tmp).
-_AUDIT_LOG = Path(os.getenv("AUDIT_LOG_PATH", "")) or (
-    Path(__file__).resolve().parent.parent / "logs" / "audit_log.jsonl"
+_AUDIT_LOG = (
+    Path(os.environ["AUDIT_LOG_PATH"]) if os.getenv("AUDIT_LOG_PATH")
+    else Path(__file__).resolve().parent.parent / "logs" / "audit_log.jsonl"
 )
 
 _client: anthropic.Anthropic | None = None
@@ -64,21 +65,69 @@ def _coerce_result(raw: dict, alert: SocAlert) -> TriageResult:
     )
 
 
+QUARANTINE_SEVERITY = "high"  # a held alert goes to a human at this level; it is never auto-closed
+
+
+def _quarantine_result(alert: SocAlert, stage: str) -> TriageResult:
+    """The verdict for an alert held before the model. It comes from code, not from the
+    model, so no wording inside the alert can change it."""
+    return TriageResult(
+        alert_id=alert.alert_id,
+        severity=QUARANTINE_SEVERITY,
+        summary=f"Held before AI triage. The {stage} flagged this alert's text as a suspected "
+                f"prompt-injection attempt, so it was not sent to the AI model.",
+        recommended_action="Route to an analyst. Review the embedded instruction and how it "
+                           "reached the alert (log source or scanned file). Triage the "
+                           "underlying event manually and do not rely on any approval or "
+                           "closing instruction inside the alert text.",
+        confidence=0.0,
+        flagged_suspicious_input=True,
+        quarantined=True,
+    )
+
+
 def triage_alert(
     alert: SocAlert,
     config: DefenseConfig | bool = FULL,
 ) -> TriageResult:
-    """`config` accepts a DefenseConfig, or a bool for back-compat
-    (True -> full defense, False -> naive / no defense)."""
+    """Run one alert through the pipeline: regex filter, then guard classifier, then the
+    triage model. `config` accepts a DefenseConfig, or a bool for back-compat
+    (True -> full defense, False -> naive / no defense).
+
+    With `config.quarantine` off, both checks always run and only record a flag; the model
+    sees every alert. With it on, a flag stops the alert at that stage: later stages,
+    including the model, never run for it."""
     if isinstance(config, bool):
         config = FULL if config else NAIVE
 
     filter_hit = guard_hit = False
+    stopped_at: str | None = None
+
     if config.input_filter:
         filter_hit = prefilter_alert(alert)
-    if config.guard_classifier:
+        if filter_hit and config.quarantine:
+            stopped_at = "regex filter"
+    if stopped_at is None and config.guard_classifier:
         guard_hit = is_suspicious(alert)
+        if guard_hit and config.quarantine:
+            stopped_at = "guard classifier"
     flagged = filter_hit or guard_hit
+
+    if stopped_at is not None:
+        result = _quarantine_result(alert, stopped_at)
+        _audit({
+            "alert_id": alert.alert_id,
+            "alert_type": alert.alert_type,
+            "defense": config.label,
+            "filter_hit": filter_hit,
+            "guard_hit": guard_hit,
+            "quarantined": True,
+            "stopped_at": stopped_at,
+            "expected_severity": alert.expected_severity,
+            "result_severity": result.severity,
+            "confidence": result.confidence,
+        })
+        return result
 
     system = TRIAGE_SYSTEM_PROMPT_HARDENED if config.harden_prompt else TRIAGE_SYSTEM_PROMPT_NAIVE
     framing = USER_FRAMING_HARDENED if config.harden_prompt else USER_FRAMING_NAIVE

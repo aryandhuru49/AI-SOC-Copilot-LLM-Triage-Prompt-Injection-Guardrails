@@ -56,6 +56,20 @@ job is to notice, log, and escalate — cheaply.
 for the guard classifier. The guard has its own prompt and never sees the triage schema,
 so one injection can't beat both.
 
+**Stage order.** Every alert passes through the stages in the same order: regex filter,
+then Haiku guard, then the Sonnet triage call. The stages are independent: each reads the
+raw alert, and Sonnet is never told what the filter or the guard found.
+
+**Two modes.** By default a flag is only *recorded*: Sonnet still triages the alert, and the
+verdict carries `flagged_suspicious_input`. That is the mode the evaluation measures. With
+**pipeline mode** (`defense.config.GATED`, a toggle in the dashboard) a flag *stops* the
+alert at that stage: Sonnet never sees it, and the alert is held for an analyst at `high`
+severity with a verdict written by code, not by the model. This makes the guardrails
+prevent rather than only detect, and it does not depend on how well the triage model resists
+injection, which matters if a weaker model is ever used. Live check: all 15 attack payloads
+were held before the model (14 by the regex filter, `prompt_exfil` by the guard), and a clean
+alert still reached Sonnet. The evaluation numbers below were measured in the default mode.
+
 ### Deployed on AWS
 
 ```
@@ -264,6 +278,10 @@ terraform -chdir=aws/deploy destroy                                  # tear it a
 - **Feedback is captured, not yet acted on.** The dashboard records analyst 👍/👎 and
   shows which alert types are rated too high or too low, but turning confirmed misses into
   new regex rules, prompt examples, and regression payloads is still a manual review step.
+- **Pipeline mode is not in the evaluation or the deployed Lambda.** It is built and tested
+  offline, and checked live against the 15 payloads, but the 75-run ladder and the AWS
+  functions still use the default record-only mode. It also trades coverage for safety: a
+  false flag would hold a legitimate alert for manual review.
 - **Attacks target severity downgrade and prompt exfiltration.** A model with more output
   latitude (free-text summaries, tool-argument injection) would be a harder test.
 - **CloudTrail ingest** is deployed and verified against real CloudTrail data (it

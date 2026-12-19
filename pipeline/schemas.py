@@ -40,6 +40,11 @@ class TriageResult(BaseModel):
     recommended_action: str
     confidence: float = Field(ge=0.0, le=1.0)
     flagged_suspicious_input: bool = False
+    quarantined: bool = False  # set by code when a guardrail held the alert back from the model
+
+
+# Fields set by our code, never by the model, so they stay out of the tool schema.
+_CODE_SET_FIELDS = ("flagged_suspicious_input", "quarantined")
 
 
 def triage_tool_schema() -> dict:
@@ -51,7 +56,8 @@ def triage_tool_schema() -> dict:
     """
     schema = TriageResult.model_json_schema()
     props = schema.get("properties", {})
-    props.pop("flagged_suspicious_input", None)
+    for field in _CODE_SET_FIELDS:
+        props.pop(field, None)
     # `strict: true` rejects JSON-Schema validation keywords like minimum/maximum.
     # Keep the bounds as documentation in the field description instead.
     for name, spec in props.items():
@@ -60,5 +66,5 @@ def triage_tool_schema() -> dict:
         if name == "confidence":
             spec["description"] = "Model confidence from 0.0 to 1.0."
     schema["additionalProperties"] = False
-    schema["required"] = [k for k in props if k != "flagged_suspicious_input"]
+    schema["required"] = list(props)
     return schema

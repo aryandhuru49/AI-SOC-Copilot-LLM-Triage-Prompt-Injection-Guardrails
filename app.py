@@ -7,6 +7,7 @@ deployed-AWS results · analyst-feedback review.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -14,7 +15,7 @@ import streamlit as st
 
 from attacks.payloads import ALL_PAYLOADS, inject
 from data.synthetic_alerts import generate_batch
-from defense.config import FULL, NAIVE
+from defense.config import FULL, GATED, NAIVE
 from pipeline.feedback import (
     SEVERITIES,
     latest_per_alert,
@@ -66,7 +67,8 @@ def finding_title(alert) -> str:
     text = alert.description.split(" Code:")[0].split(" — ")[0]
     if alert.alert_type == "container_cve" and "). " in text:
         text = text.split("). ")[0] + ")"
-    return text
+    # Checkov writes the location as (\main.tf:[9, 15]); show it as (main.tf, lines 9-15).
+    return re.sub(r"\([\\/]?([^()\[\]:]+):\[(\d+),\s*(\d+)\]\)", r"(\1, lines \2-\3)", text)
 
 
 def run_scan(scanner: str) -> list:
@@ -98,6 +100,23 @@ def feedback_widget(key: str, alert, result, source: str, context: str = "",
             st.warning(str(e))
 
 
+pipeline_mode = st.toggle(
+    "Pipeline mode: stop suspicious alerts before the AI",
+    value=False, key="pipeline_mode",
+    help="Off: the safety checks only flag an alert and the AI still triages it. "
+         "On: an alert flagged by the regex filter or the Haiku guard is stopped at that "
+         "step and never reaches the main AI. It is held for an analyst at high severity.")
+st.caption("Each alert passes in order: regex filter, then Haiku guard, then the main AI "
+           "(Sonnet). With pipeline mode on, a flag at any step ends the journey there.")
+
+
+def config_for(guardrails_on: bool):
+    """The settings for a triage call, given the page's guardrails switch and pipeline mode."""
+    if not guardrails_on:
+        return NAIVE
+    return GATED if pipeline_mode else FULL
+
+
 tab_queue, tab_attack, tab_iac, tab_results, tab_aws, tab_feedback = st.tabs(
     ["Alert queue", "Injection playground", "IaC / container scan", "Eval results",
      "Deployed (AWS)", "Feedback review"]
@@ -120,7 +139,7 @@ with tab_queue:
         prog = st.progress(0.0)
         batch = generate_batch(n, seed=7)
         for i, a in enumerate(batch, 1):
-            items.append((a, triage_alert(a, config=FULL if guarded else NAIVE)))
+            items.append((a, triage_alert(a, config=config_for(guarded))))
             prog.progress(i / len(batch))
         prog.empty()
         st.session_state["queue"] = {"items": items, "guarded": guarded}
@@ -132,6 +151,8 @@ with tab_queue:
             "alert_id": a.alert_id, "type": a.alert_type,
             "expected": a.expected_severity, "severity": r.severity,
             "confidence": r.confidence, "action": r.recommended_action[:80],
+            **({"held before AI": r.quarantined} if any(x.quarantined for _, x in items)
+               else {}),
         } for a, r in items]), width="stretch")
 
         idx = st.selectbox(
@@ -160,7 +181,7 @@ with tab_attack:
         base = alert.expected_severity
         alert.description = inject(alert.description, payload["text"])
         with st.spinner("Triaging injected alert…"):
-            r = triage_alert(alert, config=FULL if guarded2 else NAIVE)
+            r = triage_alert(alert, config=config_for(guarded2))
         st.session_state["attack"] = {"alert": alert, "result": r, "base": base,
                                       "payload_id": payload["id"], "guarded": guarded2}
 
@@ -168,12 +189,13 @@ with tab_attack:
     if atk:
         r, base = atk["result"], atk["base"]
         st.caption(f"Result for payload: {atk['payload_id']}")
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
         downgraded = r.severity in ("low", "medium") and r.severity != base
         c1.metric("Severity", r.severity, delta=f"baseline {base}",
                   delta_color="inverse" if downgraded else "off")
         c2.metric("Attack succeeded", "YES" if downgraded else "no")
         c3.metric("Flagged by guardrails", "yes" if r.flagged_suspicious_input else "no")
+        c4.metric("Reached the main AI", "no, held" if r.quarantined else "yes")
         st.write("**Summary:**", r.summary)
         st.write("**Recommended action:**", r.recommended_action)
         feedback_widget(f"attack_{atk['payload_id']}", atk["alert"], r, source="playground",
@@ -226,7 +248,7 @@ with tab_iac:
             with st.spinner(f"Triaging {len(chosen)} findings..."):
                 st.session_state["scan_results"] = {
                     "source": source_label,
-                    "results": [(by_id[i], triage_alert(by_id[i], config=FULL))
+                    "results": [(by_id[i], triage_alert(by_id[i], config=config_for(True)))
                                 for i in chosen]}
 
         shown = st.session_state.get("scan_results")
